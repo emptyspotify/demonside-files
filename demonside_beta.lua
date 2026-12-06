@@ -1,7 +1,7 @@
 --- @diagnostic disable
 --- @name demonside
 --- @author sqwat1337
---- @version 1.1
+--- @version 1.2
 --- @description all-in-one visuals & misc
 
 local ffi = require("ffi")
