@@ -1,7 +1,7 @@
 --- @diagnostic disable
 --- @name demonside
 --- @author sqwat1337
---- @version 1.2
+--- @version 1.2.1
 --- @description all-in-one visuals & misc
 
 local ffi = require("ffi")
@@ -267,12 +267,12 @@ local pui = {}; do
             return element
         end
 
-        function c_section:slider_int(name, default, min, max)
-            return c_element.__new(self:attach(self.__raw:slider_int(self:id(name), name, default, min, max)))
+        function c_section:slider_int(name, default, min, max, id)
+            return c_element.__new(self:attach(self.__raw:slider_int(self:id(id or name), name, default, min, max)))
         end
 
-        function c_section:slider_float(name, default, min, max)
-            return c_element.__new(self:attach(self.__raw:slider_float(self:id(name), name, default, min, max)))
+        function c_section:slider_float(name, default, min, max, id)
+            return c_element.__new(self:attach(self.__raw:slider_float(self:id(id or name), name, default, min, max)))
         end
 
         function c_section:input_string(name, default)
@@ -303,6 +303,7 @@ local pui = {}; do
             local raw = self:attach(self.__raw:label(name))
 
             local element = c_element.__new(raw)
+            element.__control = false -- a label can own settings but has no value
             if not gear_fn then return element end
 
             if type(gear_fn) ~= "function" then
@@ -324,12 +325,13 @@ local pui = {}; do
             return self:attach(self.__raw:separator())
         end
 
-        local function choice(self, method, multi, name, items, default, ...)
+        local function choice(self, method, multi, name, items, default, id, ...)
             local element   = c_choice.__new(nil, items, multi)
             local args      = { ... }
 
             element.__build = function()
-                local raw = self.__raw[method](self.__raw, self:id(name), name, element.__items, element:to_raw(default),
+                local raw = self.__raw[method](self.__raw, self:id(id or name), name, element.__items,
+                    element:to_raw(default),
                     unpack(args))
                 return self:attach(raw)
             end
@@ -348,16 +350,16 @@ local pui = {}; do
             return element
         end
 
-        function c_section:multicombo(name, items, default)
-            return choice(self, "multicombo", true, name, items, default)
+        function c_section:multicombo(name, items, default, id)
+            return choice(self, "multicombo", true, name, items, default, id)
         end
 
         function c_section:list(name, items, default, has_expand)
-            return choice(self, "list", false, name, items, default, has_expand)
+            return choice(self, "list", false, name, items, default, nil, has_expand)
         end
 
         function c_section:multilist(name, items, default, has_expand)
-            return choice(self, "multilist", true, name, items, default, has_expand)
+            return choice(self, "multilist", true, name, items, default, nil, has_expand)
         end
 
         function c_section.__new(name, raw)
@@ -1689,32 +1691,39 @@ local discord = {}; do
 end
 
 local config = {}; do
-    local function is_control(value)
-        if type(value) == "table" then
-            return rawget(value, "__control") == true
+    local function control_of(value)
+        if type(value) == "table" and rawget(value, "__control") then
+            return rawget(value, "__raw")
+        elseif type(value) == "userdata" then
+            return value
         end
+    end
 
-        if type(value) ~= "userdata" then
-            return false
-        end
-
-        local ok, get = pcall(function() return value.get end)
-        return ok and get ~= nil
+    local function method(control, name)
+        if not control then return end
+        local ok, fn = pcall(function() return control[name] end)
+        if ok and type(fn) == "function" then return fn end
     end
 
     local function for_each_control(node, path, fn)
         for key, value in pairs(node) do
             if type(key) == "string" and key:sub(1, 2) ~= "__" then
                 local value_path = path and f("%s.%s", path, key) or key
-
-                if is_control(value) then
-                    fn(value_path, type(value) == "table" and value.__raw or value)
-                end
-
+                local control = control_of(value)
+                if control then fn(value_path, control) end
+                -- Labels and other non-value containers may still have children.
                 if type(value) == "table" then
                     for_each_control(value, value_path, fn)
                 end
             end
+        end
+    end
+
+    function config.copy_value(source, target)
+        local src, dst = control_of(source), control_of(target)
+        local get, set = method(src, "get"), method(dst, "set")
+        if get and set then
+            pcall(function() set(dst, get(src)) end)
         end
     end
 
@@ -1740,33 +1749,68 @@ local config = {}; do
     end
 
     function config.export(menu)
-        local data, count = {}, 0
-
+        local data, count = { __ambience_version = 3 }, 0
         for_each_control(menu, nil, function(path, control)
-            data[path] = to_json(control:get())
-            count = count + 1
+            local get = method(control, "get")
+            if not get then return end
+            local ok, value = pcall(function() return to_json(get(control)) end)
+            if ok and value ~= nil then
+                data[path] = value
+                count = count + 1
+            end
         end)
 
-        clipboard.set(base64.encode(json.encode(data)))
-        notify.show(script.name, f("Exported %d settings", count), 3)
+        local ok = count > 0 and pcall(function()
+            clipboard.set(base64.encode(json.encode(data)))
+        end)
+        notify.show(script.name, ok and f("Exported %d settings", count) or "Config export failed", 3)
     end
 
     function config.import(menu)
-        local ok, data = pcall(json.decode, base64.decode(clipboard.get() or ""))
-        if not ok or data == nil then
+        local ok, data = pcall(function()
+            return json.decode(base64.decode(clipboard.get() or ""))
+        end)
+        if not ok or type(data) ~= "table" then
             notify.show(script.name, "Invalid config in clipboard", 3)
             return
         end
 
         local count = 0
-
-        for_each_control(menu, nil, function(path, control)
+        local function apply(path, control)
             local value = data[path]
-            if value ~= nil and pcall(control.set, control, from_json(value)) then
+            if not data.__ambience_version and path:match("^ambience%.sections%..+%.weather%.wetness_intensity$") then
+                local old = tonumber(data[(path:gsub("wetness_intensity$", "intensity"))])
+                if old then value = old * 3 end
+            end
+            if value == nil then return end
+            if data.__ambience_version == 2 and path:match("^ambience%.sections%..+%.removals$") and tonumber(value) then
+                -- The fifth bit was removed, shifting the next three options down.
+                value = bit.bor(bit.band(value, 15), bit.rshift(bit.band(value, 224), 1))
+            end
+            if not data.__ambience_version and path:match("^ambience%.sections%.") then
+                if path:match("%.fog%.start$") or path:match("%.fog%.finish$") then
+                    value = clamp((tonumber(value) or 0) * 0.0254, 0, path:match("%.start$") and 100 or 125)
+                elseif path:match("%.removals$") and tonumber(value) then
+                    value = bit.bor(bit.band(control:get(), bit.bnot(7ULL)), bit.band(tonumber(value), 7))
+                end
+            end
+            local set = method(control, "set")
+            if set and pcall(function() set(control, from_json(value)) end) then
                 count = count + 1
             end
-        end)
+        end
 
+        -- The saved-map callback rebuilds controls. Run it before walking them.
+        if menu.ambience then
+            apply("ambience.saved", control_of(menu.ambience.saved))
+            menu.ambience.__sync()
+        end
+        for_each_control(menu, nil, function(path, control)
+            if path ~= "ambience.saved" then apply(path, control) end
+        end)
+        if menu.ambience then
+            for _, section in pairs(menu.ambience.sections) do section.__normalize() end
+        end
         notify.show(script.name, f("Imported %d settings", count), 3)
     end
 end
@@ -2520,45 +2564,55 @@ local environment = {}; do
         return pui.find(locales.visuals, locales.world, locales.environment, ...)
     end
 
-    environment.SKYBOXES      = {
+    environment.SKYBOXES       = {
         "Default", "Cloudy", "Night", "Overcast", "Dust II", "Mirage", "Nuke", "Vertigo", "Italy", "Office", "Baggage"
     }
 
-    environment.HIDE_FOG      = 0x10ULL
-    environment.HIDE_LIGHTING = 0x08ULL
-    environment.HIDE_SHADOWS  = 0x40ULL
+    environment.modulation     = find(locales.scene, "World Modulation")
+    environment.world          = find("World Modulation", "World")
+    environment.clouds         = find("World Modulation", "Clouds")
+    environment.sun            = find("World Modulation", "Sun")
+    environment.skybox         = find("World Modulation", "Skybox")
+    environment.skybox_color   = find("World Modulation", "Skybox", "Color")
+    environment.hide_effects   = find(locales.scene, "Hide Effects")
 
-    environment.modulation    = find(locales.scene, "World Modulation")
-    environment.world         = find(locales.scene, "World Modulation", "Settings", "World")
-    environment.clouds        = find(locales.scene, "World Modulation", "Settings", "Clouds")
-    environment.sun           = find(locales.scene, "World Modulation", "Settings", "Sun")
-    environment.skybox        = find(locales.scene, "World Modulation", "Settings", "Skybox")
-    environment.skybox_color  = find(locales.scene, "World Modulation", "Settings", "Skybox", "Color")
-    environment.hide_effects  = find(locales.scene, "Hide Effects")
+    environment.fog            = find(locales.atmosphere, "Fog")
+    environment.fog_color      = find("Fog", "Color")
+    environment.fog_strength   = find("Fog", "Strength")
+    environment.fog_start      = find("Fog", "Start Distance")
+    environment.fog_end        = find("Fog", "End Distance")
 
-    environment.fog           = find(locales.atmosphere, "Fog")
-    environment.fog_color     = find(locales.atmosphere, "Fog", "Color")
-    environment.fog_strength  = find(locales.atmosphere, "Fog", "Color", "Strength")
-    environment.fog_start     = find(locales.atmosphere, "Fog", "Color", "Start Distance")
-    environment.fog_end       = find(locales.atmosphere, "Fog", "Color", "End Distance")
+    environment.dof            = find(locales.post_processing, "Depth of Field")
+    environment.dof_near       = find("Depth of Field", "Near Blur")
+    environment.dof_far        = find("Depth of Field", "Far Blur")
 
-    environment.dof           = pui.find(locales.visuals, locales.camera, locales.post_processing, "Override DOF")
-    environment.dof_near      = pui.find(locales.visuals, locales.camera, locales.post_processing, "Override DOF",
-        "Near Blurry")
-    environment.dof_far       = pui.find(locales.visuals, locales.camera, locales.post_processing, "Override DOF",
-        "Far Blurry")
+    environment.lighting       = find(locales.atmosphere, "Lighting")
+    environment.light_color    = find("Lighting", "Color")
+    environment.brightness     = find("Lighting", "Brightness")
+    environment.direction      = find("Lighting", "Direction")
+    environment.pitch          = find("Lighting", "Pitch")
+    environment.yaw            = find("Lighting", "Yaw")
 
-    environment.lighting      = find(locales.atmosphere, "Lighting")
-    environment.light_color   = find(locales.atmosphere, "Lighting", "Color")
-    environment.brightness    = find(locales.atmosphere, "Lighting", "Color", "Brightness")
-    environment.direction     = find(locales.atmosphere, "Lighting", "Color", "Direction")
-    environment.pitch         = find(locales.atmosphere, "Lighting", "Color", "Pitch")
-    environment.yaw           = find(locales.atmosphere, "Lighting", "Color", "Yaw")
+    environment.wetness        = find(locales.atmosphere, "Wetness")
+    environment.wetness_local  = find("Wetness", "Local Only")
+    environment.wetness_power  = find("Wetness", "Intensity")
+    environment.wetness_speed  = find("Wetness", "Speed")
 
-    environment.wetness       = find(locales.atmosphere, "Wetness")
-    environment.wetness_local = find(locales.atmosphere, "Wetness", "Settings", "Local Only")
-    environment.wetness_power = find(locales.atmosphere, "Wetness", "Settings", "Intensity")
-    environment.wetness_speed = find(locales.atmosphere, "Wetness", "Settings", "Speed")
+    environment.bloom          = find(locales.post_processing, "Bloom")
+    environment.bloom_strength = find("Bloom", "Strength")
+    environment.bloom_area     = find("Bloom", "Area")
+    environment.bloom_softness = find("Bloom", "Softness")
+
+    environment.effects        = { "Fog", "Lighting", "Shadows", "Flash", "Decals", "Particles", "Model Occlusion" }
+    environment.flags          = {
+        Fog = 0x10ULL,
+        Lighting = 0x08ULL,
+        Shadows = 0x40ULL,
+        Flash = 0x01ULL,
+        Decals = 0x04ULL,
+        Particles = 0x20ULL,
+        ["Model Occlusion"] = 0x80ULL
+    }
 end
 
 local menu = {}; do
@@ -2631,8 +2685,7 @@ local menu = {}; do
             local hidden = environment.hide_effects:get() or 0ULL
             local removals = {}
 
-            for name, flag in pairs({ Fog = environment.HIDE_FOG, Lighting = environment.HIDE_LIGHTING,
-                Shadows = environment.HIDE_SHADOWS }) do
+            for name, flag in pairs(environment.flags) do
                 if bit.band(hidden, flag) ~= 0ULL then
                     removals[#removals + 1] = name
                 end
@@ -2648,8 +2701,8 @@ local menu = {}; do
                 fog          = environment.fog:get() or false,
                 fog_color    = environment.fog_color:get() or color(255, 255, 255),
                 fog_strength = environment.fog_strength:get() or 50,
-                fog_start    = environment.fog_start:get() or 450,
-                fog_end      = environment.fog_end:get() or 5000,
+                fog_start    = environment.fog_start:get() or 11.43,
+                fog_end      = environment.fog_end:get() or 125,
                 dof          = environment.dof:get() or false,
                 dof_near     = environment.dof_near:get() or -100,
                 dof_far      = environment.dof_far:get() or 2000,
@@ -2661,7 +2714,7 @@ local menu = {}; do
                 yaw          = environment.yaw:get() or 0,
                 wetness      = environment.wetness:get() or false,
                 local_only   = environment.wetness_local:get() ~= false,
-                intensity    = math.floor((environment.wetness_power:get() or 150) / 3 + 0.5),
+                intensity    = environment.wetness_power:get() or 150,
                 speed        = environment.wetness_speed:get() or 1,
                 removals     = removals,
             }
@@ -2671,11 +2724,67 @@ local menu = {}; do
             for key, value in pairs(from) do
                 local target = type(key) == "string" and key:sub(1, 2) ~= "__" and rawget(to, key)
 
-                if target and type(value) == "table" and rawget(value, "__control") then
-                    target:set(value:get())
+                if type(target) == "table" and type(value) == "table" then
+                    config.copy_value(value, target)
                     copy(value, target)
                 end
             end
+        end
+
+        local function fog_distance(gear, name, default, limit)
+            -- Read the old integer control once. A separate ID keeps old saved
+            -- values in game units from being clamped as metres on reload.
+            local old = gear:slider_int(name, -1, -1, 5000)
+            local units = old:get()
+            old:remove()
+            if units >= 0 then default = units * 0.0254 end
+            return gear:slider_float(name, clamp(default, 0, limit), 0, limit, name .. "_m"):format("%.1f m")
+        end
+
+        local function add_removals(section, defaults)
+            local old = section:multicombo("Removals", { "Fog", "Lighting", "Shadows" }, defaults)
+            local initial = old:get()
+            old:remove()
+            for _, name in ipairs(defaults) do
+                if name ~= "Fog" and name ~= "Lighting" and name ~= "Shadows" then
+                    initial[#initial + 1] = name
+                end
+            end
+            -- Read the previous layout by name, then discard its obsolete positions.
+            local legacy = { unpack(environment.effects) }
+            table.insert(legacy, 5, "Unused")
+            local previous = section:multicombo("Removals", legacy, initial, "Removals_v2")
+            initial = previous:get()
+            previous:remove()
+            local removals = section:multicombo("Removals", environment.effects, initial, "Removals_v3")
+            section.removals = removals
+            -- The last edit wins. An active override takes precedence on load.
+            local function unhide(name)
+                if not removals:get(name) then return end
+                local selected = removals:get()
+                for i, item in ipairs(selected) do
+                    if item == name then
+                        table.remove(selected, i); break
+                    end
+                end
+                removals:set(selected)
+            end
+            local overrides = { Fog = section.fog, Lighting = section.lighting }
+            function section.__normalize()
+                for name, toggle in pairs(overrides) do
+                    if toggle:get() then unhide(name) end
+                end
+            end
+
+            section.__normalize()
+            for name, toggle in pairs(overrides) do
+                toggle:set_callback(function(on) if on then unhide(name) end end)
+            end
+            removals:set_callback(function()
+                for name, toggle in pairs(overrides) do
+                    if removals:get(name) and toggle:get() then toggle:set(false) end
+                end
+            end)
         end
 
         function ambience:add(map_name)
@@ -2707,8 +2816,8 @@ local menu = {}; do
                 return {
                     color    = gear:color_edit("Color", value.fog_color),
                     strength = gear:slider_int("Strength", value.fog_strength, 0, 100):format("%d%%"),
-                    start    = gear:slider_int("Start Distance", value.fog_start, 1, 4000),
-                    finish   = gear:slider_int("End Distance", value.fog_end, 1, 5000),
+                    start    = fog_distance(gear, "Start Distance", value.fog_start, 100),
+                    finish   = fog_distance(gear, "End Distance", value.fog_end, 125),
                 }
             end)
 
@@ -2739,28 +2848,41 @@ local menu = {}; do
 
                 gear:separator()
 
-                local surface    = gear:combo("Surface", { "None", "Frost", "Wetness" },
+                local surface           = gear:combo("Surface", { "None", "Frost", "Wetness" },
                     value.wetness and "Wetness" or "None")
-                local intensity  = gear:slider_int("Intensity", value.intensity, 0, 100):format("%d%%")
-                local speed      = gear:slider_float("Speed", value.speed, 0, 5):format("%.1fx")
-                local local_only = gear:checkbox("Local Only", value.local_only)
+                local intensity         = gear:slider_int("Intensity", 50, 0, 100):format("%d%%")
+                local wetness_intensity = gear:slider_int("Intensity", value.intensity, 0, 300, "Wetness Intensity")
+                    :format("%d%%")
+                local speed             = gear:slider_float("Speed", value.speed, 0, 5):format("%.1fx")
+                local local_only        = gear:checkbox("Local Only", value.local_only)
 
                 density:visible_if(function() return effect:get() ~= "None" end)
-                intensity:visible_if(function() return surface:get() ~= "None" end)
+                intensity:visible_if(function() return surface:get() == "Frost" end)
+                wetness_intensity:visible_if(function() return surface:get() == "Wetness" end)
                 local_only:visible_if(function() return surface:get() ~= "None" end)
                 speed:visible_if(function() return surface:get() == "Wetness" end)
 
                 return {
-                    effect     = effect,
-                    density    = density,
-                    surface    = surface,
-                    intensity  = intensity,
-                    local_only = local_only,
-                    speed      = speed,
+                    effect            = effect,
+                    density           = density,
+                    surface           = surface,
+                    intensity         = intensity,
+                    wetness_intensity = wetness_intensity,
+                    local_only        = local_only,
+                    speed             = speed,
                 }
             end)
 
-            section.removals = section:multicombo("Removals", { "Fog", "Lighting", "Shadows" }, value.removals)
+            section.bloom = section:checkbox("Bloom", environment.bloom:get() or false, function(gear)
+                return {
+                    strength = gear:slider_int("Strength", environment.bloom_strength:get() or 100, 0, 300):format(
+                        "%d%%"),
+                    area = gear:slider_int("Area", environment.bloom_area:get() or 50, 0, 100):format("%d%%"),
+                    softness = gear:slider_int("Softness", environment.bloom_softness:get() or 50, 0, 100):format("%d%%"),
+                }
+            end)
+
+            add_removals(section, value.removals)
 
             for key, item in pairs(section) do
                 if type(item) == "table" and item.__control and key ~= "enable" then
@@ -2837,6 +2959,7 @@ local menu = {}; do
         ambience:add("Global")
         sync()
 
+        ambience.__sync = sync
         ambience.saved:set_callback(sync)
         ambience.sections = sections
     end
@@ -2865,15 +2988,11 @@ local menu = {}; do
 
         local widgets = visuals:section("Widgets", 1); do
             widgets.watermark  = widgets:checkbox("Watermark", true, function(gear)
-                local position  = gear:combo("Position", { "Top", "Bottom" })
-                local fields    = gear:multicombo("Fields", { "Branch", "Time", "Username", "Framerate" },
+                local position = gear:combo("Position", { "Top", "Bottom" })
+                local fields   = gear:multicombo("Fields", { "Branch", "Time", "Username", "Framerate" },
                     { "Branch", "Time", "Username" }):required()
-                local separator = gear:separator()
-                local username  = gear:input_string("Username", "")
+                local username = gear:input_string("Username", "")
 
-                separator:visible_if(function()
-                    return fields:get("Username")
-                end)
                 username:visible_if(function()
                     return fields:get("Username")
                 end)
@@ -2969,10 +3088,11 @@ local ambience = {}; do
     local tab      = menu.ambience
     local sections = tab.sections
 
-    local HIDDEN   = bit.bor(environment.HIDE_FOG, environment.HIDE_LIGHTING, environment.HIDE_SHADOWS)
-    local WHITE    = color(255, 255, 255)
+    local HIDDEN   = 0ULL
+    for _, flag in pairs(environment.flags) do HIDDEN = bit.bor(HIDDEN, flag) end
+    local WHITE   = color(255, 255, 255)
 
-    local applied  = {}
+    local applied = {}
 
     local function pick(condition, value)
         if condition then
@@ -3005,28 +3125,30 @@ local ambience = {}; do
             return
         end
 
-        applied[reference] = id
+        if value ~= nil and reference.__original == nil and not reference:object() then return end
+        if type(value) == "table" then value = color(value.r, value.g, value.b, value.a) end
         reference:override(value)
+        applied[reference] = id
     end
 
-    local function hidden(profile)
-        if not profile then
-            return
+    -- Merge only the flags owned by Ambience, including when restoring them.
+    local original_flags, last_flags
+    local function apply_removals(profile)
+        local flags
+        if profile then
+            flags = 0ULL
+            for _, name in ipairs(profile.removals:get()) do
+                flags = bit.bor(flags, environment.flags[name])
+            end
         end
-
-        local reference = environment.hide_effects
-        local base = reference.__original
-        if base == nil then
-            base = reference:get()
-        end
-
-        local mask = bit.band(base, bit.bnot(HIDDEN))
-
-        if profile.removals:get("Fog") then mask = bit.bor(mask, environment.HIDE_FOG) end
-        if profile.removals:get("Lighting") then mask = bit.bor(mask, environment.HIDE_LIGHTING) end
-        if profile.removals:get("Shadows") then mask = bit.bor(mask, environment.HIDE_SHADOWS) end
-
-        return mask
+        if flags == last_flags then return end
+        local current = environment.hide_effects:get()
+        if current == nil then return end
+        original_flags = original_flags or bit.band(current, HIDDEN)
+        local mask = bit.bor(bit.band(current, bit.bnot(HIDDEN)), flags or original_flags)
+        if current ~= mask then environment.hide_effects:set(mask) end
+        last_flags = flags
+        if not profile then original_flags = nil end
     end
 
     local function skybox(name)
@@ -3083,6 +3205,12 @@ local ambience = {}; do
             return pick(profile, neutral)
         end
 
+        local bloom = enabled(profile and profile.bloom)
+        apply(environment.bloom, state(bloom))
+        apply(environment.bloom_strength, bloom and bloom.strength:get())
+        apply(environment.bloom_area, bloom and bloom.area:get())
+        apply(environment.bloom_softness, bloom and bloom.softness:get())
+
         apply(environment.modulation, state(sky or night))
         apply(environment.skybox, either(sky, sky and skybox(sky.skybox:get()), 0))
         apply(environment.world, either(night, night and night.color:get(), WHITE))
@@ -3109,13 +3237,14 @@ local ambience = {}; do
 
         apply(environment.wetness, state(wetness))
         apply(environment.wetness_local, pick(wetness, wetness and wetness.local_only:get()))
-        apply(environment.wetness_power, wetness and wetness.intensity:get() * 3)
+        apply(environment.wetness_power, wetness and wetness.wetness_intensity:get())
         apply(environment.wetness_speed, wetness and wetness.speed:get())
 
-        apply(environment.hide_effects, hidden(profile))
+        apply_removals(profile)
     end
 
     function ambience.shutdown()
+        apply_removals(nil)
         for reference in pairs(applied) do
             reference:override()
         end
@@ -3147,10 +3276,9 @@ local visuals = {}; do
 
     local scope_transparency = {}; do
         local master   = in_game.scope
-        local chams    = pui.find(locales.visuals, locales.player, locales.local_colored_models, "Chams", "Material",
-            "Color")
-        local header   = pui.find(locales.visuals, locales.player, locales.local_colored_models, "Chams")
-        local material = pui.find(locales.visuals, locales.player, locales.local_colored_models, "Chams", "Material")
+        local header   = pui.find(locales.visuals, locales.player, locales.local_player, "Chams")
+        local material = pui.find(locales.visuals, locales.player, locales.local_player, "Chams", "Material")
+        local chams    = pui.find(locales.visuals, locales.player, locales.local_player, "Chams", "Material", "Color")
 
         local function restore()
             chams:override()
@@ -3167,16 +3295,15 @@ local visuals = {}; do
                 return
             end
 
-            header:override(true)
-
-            if (material.__original or material:get()) == 0 then
-                material:override(1)
-            end
-
             local base = chams.__original or chams:get()
-            if base then
-                chams:override(color(base.r, base.g, base.b, math.floor(base.a * (1 - master.alpha:get() / 100))))
+            local kind = material.__original or material:get()
+            if type(header:get()) ~= "boolean" or type(kind) ~= "number" or not base or not base.a then
+                restore()
+                return
             end
+            header:override(true)
+            if kind == 0 then material:override(1) end
+            chams:override(color(base.r, base.g, base.b, math.floor(base.a * (1 - master.alpha:get() / 100))))
         end
 
         function scope_transparency.unload()
@@ -3802,14 +3929,14 @@ local visuals = {}; do
         end
 
         local function bind(...)
-            return pui.find("Ragebot", "Aimbot", ...)
+            return pui.find(locales.ragebot, "Aimbot", ...)
         end
 
-        local double_tap = bind("General", "Aimbot", "Double Tap")
-        local duck_peek  = bind("General", "Aimbot", "Duck Peek Assist")
-        local force_shot = bind("Settings", "Target", "Force Shot")
-        local min_damage = bind("Settings", "Target", "Min Damage")
-        local auto_peek  = pui.find("Ragebot", "Movement", "General", "Main", "Auto Peek")
+        local double_tap = bind("Aimbot", "Double Tap")
+        local duck_peek  = bind("Aimbot", "Duck Peek Assist")
+        local force_shot = bind(locales.target, "Force Shot")
+        local min_damage = bind(locales.target, "Min Damage")
+        local auto_peek  = pui.find(locales.ragebot, locales.movement, locales.main, "Auto Peek")
 
         local list       = {
             {
@@ -3975,7 +4102,7 @@ local visuals = {}; do
 
     local dmg_indicator = {}; do
         local master = in_game.damage
-        local reference = pui.find("Ragebot", "Aimbot", "Settings", "Target", "Min Damage")
+        local reference = pui.find(locales.ragebot, "Aimbot", locales.target, "Min Damage")
         local alpha = 0
 
         local OFFSET = 10
@@ -3999,7 +4126,11 @@ local visuals = {}; do
             end
 
             local damage = reference:get()
-            local value = damage
+            if type(damage) ~= "number" then
+                self.is_active = false
+                return
+            end
+            local value = tostring(damage)
 
             if damage > 100 then
                 value = f("HP+%d", damage - 100)
@@ -4706,12 +4837,16 @@ local misc = {}; do
             return true
         end
 
+        -- Parsing anonymous function types per frame exhausts LuaJIT's type table.
+        local set_visible_t = ffi.typeof("void(__fastcall*)(void*, bool)")
+        local update_visibility_t = ffi.typeof("void(__fastcall*)(void*)")
+
         local function set_visible(this, value)
-            ffi.cast("void(__fastcall*)(void*, bool)", this[0][SET_VISIBLE])(this, value)
+            ffi.cast(set_visible_t, this[0][SET_VISIBLE])(this, value)
         end
 
         local function update_visibility(this)
-            ffi.cast("void(__fastcall*)(void*)", this[0][UPDATE_VISIBILITY])(this)
+            ffi.cast(update_visibility_t, this[0][UPDATE_VISIBILITY])(this)
         end
 
         local function restore_all()
@@ -4767,7 +4902,7 @@ local misc = {}; do
     local ladder = {}; do
         local dropper         = movement.ladder_dropper
         local flying          = movement.ladder_flying
-        local assists         = pui.find("Ragebot", "Movement", "General", "Main", "Assists")
+        local assists         = pui.find(locales.ragebot, locales.movement, locales.main, "Assists")
 
         local MOVETYPE_LADDER = 9
         local IN_JUMP         = 2ULL
